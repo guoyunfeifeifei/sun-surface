@@ -79,8 +79,9 @@ python -m http.server 8080
 ## 文件结构
 
 ```text
-index.html        单文件站点（HTML + CSS + GLSL + JS）
+index.html        单文件站点（HTML + CSS + GLSL + JS；内含 SVG favicon）
 previews/         预览截图（仅文档展示，页面不引用）
+robots.txt        允许搜索引擎收录
 .nojekyll         禁用 GitHub Pages 的 Jekyll 处理
 README.md
 ```
