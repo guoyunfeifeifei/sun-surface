@@ -1,0 +1,1436 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title></title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { position: fixed; inset: 0; background: #000 radial-gradient(ellipse 58% 72% at 38% 48%, rgba(130, 52, 12, 0.95) 0%, rgba(58, 20, 5, 0.9) 34%, rgba(10, 3, 0, 0.95) 66%, #000 82%); }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: transparent; touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; outline: none; opacity: 0; transition: opacity 950ms cubic-bezier(0.22, 0.61, 0.36, 1); }
+  canvas.on { opacity: 1; }
+  canvas.instant { transition: none; }
+  canvas.dragging { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+//  HELIOS — a single-file, physically-motivated real-time solar surface study.
+//  WebGL2, no dependencies, no text in the rendered page.
+// ---------------------------------------------------------------------------
+
+const Q = new URLSearchParams(location.search);
+const qNum = (k, d) => { if (!Q.has(k)) return d; const v = parseFloat(Q.get(k)); return Number.isFinite(v) ? v : d; };
+const FROZEN = Q.get('freeze') === '1';
+const SIM_T0 = qNum('t', 0);
+const FIXED_DPR = Q.has('dpr') ? Math.max(0.25, qNum('dpr', 1)) : null;
+const FIXED_SCALE = Q.has('scale') ? Math.max(0.2, Math.min(1.6, qNum('scale', 1))) : null;
+const PIXEL_BUDGET_Q = Q.has('budget') ? qNum('budget', 3.0e6) : null;
+
+const DEG = Math.PI / 180;
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const mix = (a, b, t) => a + (b - a) * t;
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const norm3 = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scale3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+
+function dirLL(lonDeg, latDeg) {
+  const l = lonDeg * DEG, b = latDeg * DEG;
+  return [Math.cos(b) * Math.sin(l), Math.sin(b), Math.cos(b) * Math.cos(l)];
+}
+function eastLL(lonDeg) {
+  const l = lonDeg * DEG;
+  return [Math.cos(l), 0, -Math.sin(l)];
+}
+function pulseAt(t, t0, dur, period) {
+  const x = ((t - t0) % period + period) % period;
+  if (x >= dur) return 0;
+  const u = x / dur;
+  const rise = smoothstep(0.0, 0.14, u);
+  const decay = Math.exp(-3.6 * Math.max(u - 0.14, 0.0));
+  const tail = 1 - smoothstep(0.80, 1.0, u);
+  return rise * decay * tail;
+}
+
+// ---------------------------------------------------------------------------
+//  SOLAR TERRAIN DEFINITION — active regions and sunspot groups in heliographic
+//  coordinates (longitude, latitude) attached to the rotating sun.
+// ---------------------------------------------------------------------------
+const AR_DEFS = [
+  { lon: 4.5, lat: 2.5, sigma: 0.108, seed: 1.3, flare: [5.0, 15.0, 46.0], spots: [
+    { x: -0.004, y: 0.004, r: 0.0470, rot: 0.10, stretch: 1.10, seed: 1.3, bridge: 1.0, wobble: 0.20 },
+    { x: 0.082, y: -0.018, r: 0.0235, rot: -0.25, stretch: 1.05, seed: 2.7, bridge: 0.0, wobble: 0.18 },
+    { x: -0.070, y: 0.040, r: 0.0165, rot: 0.40, stretch: 1.00, seed: 4.1, bridge: 0.0, wobble: 0.16 },
+    { x: 0.042, y: 0.066, r: 0.0105, rot: 0.00, stretch: 1.00, seed: 5.6, bridge: 0.0, wobble: 0.12 },
+  ]},
+  { lon: 28.0, lat: -6.5, sigma: 0.100, seed: 6.1, flare: [24.0, 12.0, 72.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0360, rot: 0.15, stretch: 1.12, seed: 7.2, bridge: 0.0, wobble: 0.20 },
+    { x: -0.062, y: 0.034, r: 0.0210, rot: -0.30, stretch: 1.05, seed: 8.9, bridge: 0.0, wobble: 0.16 },
+    { x: 0.050, y: 0.030, r: 0.0110, rot: 0.20, stretch: 1.00, seed: 10.3, bridge: 0.0, wobble: 0.12 },
+    { x: 0.030, y: -0.060, r: 0.0125, rot: 0.00, stretch: 1.00, seed: 11.8, bridge: 0.0, wobble: 0.12 },
+  ]},
+  { lon: -32.0, lat: 12.0, sigma: 0.105, seed: 12.6, flare: [35.0, 14.0, 64.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0310, rot: -0.10, stretch: 1.10, seed: 13.1, bridge: 0.0, wobble: 0.20 },
+    { x: 0.054, y: -0.020, r: 0.0160, rot: 0.30, stretch: 1.02, seed: 14.6, bridge: 0.0, wobble: 0.15 },
+    { x: -0.040, y: 0.034, r: 0.0100, rot: 0.00, stretch: 1.00, seed: 16.0, bridge: 0.0, wobble: 0.12 },
+  ]},
+  { lon: -78.0, lat: -11.0, sigma: 0.120, seed: 17.0, flare: [30.0, 14.0, 84.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0420, rot: 0.20, stretch: 1.08, seed: 17.4, bridge: 1.0, wobble: 0.20 },
+    { x: 0.074, y: 0.028, r: 0.0190, rot: -0.20, stretch: 1.04, seed: 18.9, bridge: 0.0, wobble: 0.16 },
+    { x: -0.038, y: -0.048, r: 0.0110, rot: 0.10, stretch: 1.00, seed: 20.1, bridge: 0.0, wobble: 0.12 },
+    { x: 0.012, y: 0.072, r: 0.0085, rot: 0.00, stretch: 1.00, seed: 21.3, bridge: 0.0, wobble: 0.10 },
+  ]},
+  { lon: 74.0, lat: 15.0, sigma: 0.115, seed: 22.1, flare: [10.0, 13.0, 96.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0330, rot: -0.20, stretch: 1.10, seed: 22.6, bridge: 0.0, wobble: 0.20 },
+    { x: -0.052, y: 0.028, r: 0.0180, rot: 0.25, stretch: 1.03, seed: 23.8, bridge: 0.0, wobble: 0.15 },
+    { x: 0.046, y: -0.030, r: 0.0110, rot: 0.00, stretch: 1.00, seed: 25.0, bridge: 0.0, wobble: 0.12 },
+  ]},
+  { lon: 122.0, lat: -13.0, sigma: 0.120, seed: 25.9, flare: [42.0, 15.0, 110.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0450, rot: 0.10, stretch: 1.12, seed: 26.3, bridge: 1.0, wobble: 0.20 },
+    { x: 0.062, y: 0.040, r: 0.0210, rot: -0.25, stretch: 1.04, seed: 27.5, bridge: 0.0, wobble: 0.16 },
+    { x: -0.050, y: -0.024, r: 0.0120, rot: 0.15, stretch: 1.00, seed: 28.7, bridge: 0.0, wobble: 0.12 },
+  ]},
+  { lon: -124.0, lat: 20.0, sigma: 0.120, seed: 29.4, flare: [20.0, 12.0, 100.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0360, rot: 0.25, stretch: 1.08, seed: 29.9, bridge: 0.0, wobble: 0.20 },
+    { x: 0.056, y: -0.030, r: 0.0170, rot: -0.15, stretch: 1.03, seed: 31.1, bridge: 0.0, wobble: 0.15 },
+    { x: -0.032, y: 0.046, r: 0.0100, rot: 0.00, stretch: 1.00, seed: 32.3, bridge: 0.0, wobble: 0.12 },
+  ]},
+  { lon: 174.0, lat: 2.0, sigma: 0.125, seed: 33.2, flare: [55.0, 16.0, 120.0], spots: [
+    { x: 0.000, y: 0.000, r: 0.0480, rot: -0.10, stretch: 1.12, seed: 33.8, bridge: 1.0, wobble: 0.20 },
+    { x: -0.072, y: 0.032, r: 0.0240, rot: 0.30, stretch: 1.04, seed: 35.0, bridge: 0.0, wobble: 0.16 },
+    { x: 0.064, y: -0.028, r: 0.0150, rot: -0.20, stretch: 1.02, seed: 36.2, bridge: 0.0, wobble: 0.14 },
+    { x: 0.020, y: 0.074, r: 0.0100, rot: 0.00, stretch: 1.00, seed: 37.4, bridge: 0.0, wobble: 0.12 },
+  ]},
+];
+
+// Limb prominences: [theta0, angular half-width, height(Rsun), thickness(Rsun), seed, weight]
+// Position angle is measured around the solar limb in the image plane.
+const ARCH_DEFS = [
+  { t0:  0.200, w: 0.265, h: 0.135, th: 0.0100, seed:  1.3, weight: 1.00 },
+  { t0:  0.270, w: 0.210, h: 0.100, th: 0.0082, seed:  4.7, weight: 0.86 },
+  { t0:  0.140, w: 0.175, h: 0.072, th: 0.0068, seed:  8.2, weight: 0.76 },
+  { t0: -0.320, w: 0.200, h: 0.060, th: 0.0064, seed: 11.6, weight: 0.80 },
+  { t0: -0.400, w: 0.145, h: 0.040, th: 0.0050, seed: 14.3, weight: 0.66 },
+  { t0:  0.455, w: 0.115, h: 0.042, th: 0.0042, seed: 17.1, weight: 0.55 },
+  // negative weight = eruptive arches that only emerge while the prominence pulse is active
+  { t0:  0.190, w: 0.300, h: 0.185, th: 0.0080, seed: 21.5, weight: -1.00 },
+  { t0:  0.230, w: 0.225, h: 0.150, th: 0.0060, seed: 24.3, weight: -0.70 },
+];
+
+// Hedgerow prominences: [theta0, angular half-width, height(Rsun), seed, weight]
+// A dense curtain of vertical plasma threads with curved loop arcades above it.
+const HEDGE_DEFS = [
+  { t0:  0.205, w: 0.170, h: 0.084, seed:  2.1, weight: 1.00 },
+  { t0:  0.268, w: 0.115, h: 0.058, seed:  5.4, weight: 0.85 },
+  { t0: -0.335, w: 0.140, h: 0.040, seed:  9.3, weight: 0.82 },
+  { t0: -0.405, w: 0.085, h: 0.023, seed: 12.7, weight: 0.70 },
+];
+
+const SPOTS = [];
+const ARS = [];
+for (const ar of AR_DEFS) {
+  const C = dirLL(ar.lon, ar.lat);
+  const E1 = eastLL(ar.lon);
+  ARS.push({ C, E1, sigma: ar.sigma, seed: ar.seed, flare: ar.flare });
+  for (const s of ar.spots) {
+    SPOTS.push({ C, E1, r: s.r, ox: s.x, oy: s.y, rot: s.rot, seed: s.seed, stretch: s.stretch, bridge: s.bridge, wobble: s.wobble });
+  }
+}
+const NSPOTS = SPOTS.length, NAR = ARS.length, NARCH = ARCH_DEFS.length, NHEDGE = HEDGE_DEFS.length;
+const SPOT_C = new Float32Array(NSPOTS * 3), SPOT_E1 = new Float32Array(NSPOTS * 3), SPOT_P = new Float32Array(NSPOTS * 4), SPOT_Q = new Float32Array(NSPOTS * 4);
+SPOTS.forEach((s, i) => {
+  SPOT_C.set(s.C, i * 3); SPOT_E1.set(s.E1, i * 3);
+  SPOT_P.set([s.r, s.ox, s.oy, s.rot], i * 4);
+  SPOT_Q.set([s.seed, s.stretch, s.bridge, s.wobble], i * 4);
+});
+const AR_C = new Float32Array(NAR * 3), AR_E1 = new Float32Array(NAR * 3), AR_SIG = new Float32Array(NAR), AR_SEED = new Float32Array(NAR), AR_FLARE = new Float32Array(NAR);
+ARS.forEach((a, i) => { AR_C.set(a.C, i * 3); AR_E1.set(a.E1, i * 3); AR_SIG[i] = a.sigma; AR_SEED[i] = a.seed; });
+const ARCH_A = new Float32Array(NARCH * 4), ARCH_B = new Float32Array(NARCH * 2);
+ARCH_DEFS.forEach((a, i) => { ARCH_A.set([a.t0, a.w, a.h, a.th], i * 4); ARCH_B.set([a.seed, a.weight], i * 2); });
+const HEDGE_A = new Float32Array(NHEDGE * 4), HEDGE_B = new Float32Array(NHEDGE * 2);
+HEDGE_DEFS.forEach((a, i) => { HEDGE_A.set([a.t0, a.w, a.h, a.seed], i * 4); HEDGE_B.set([a.weight, 0.0], i * 2); });
+
+// ---------------------------------------------------------------------------
+//  WebGL2 bootstrap
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: false });
+const App = { ready: false, error: null, fps: 0, frames: 0, time: SIM_T0, simTime: SIM_T0 };
+window.__app = App;
+if (!gl) { App.error = 'WebGL2 unavailable'; return; }
+
+let floatOK = !!gl.getExtension('EXT_color_buffer_float');
+if (!floatOK) floatOK = !!gl.getExtension('EXT_color_buffer_half_float');
+const HDR_INTERNAL = floatOK ? gl.RGBA16F : gl.RGBA8;
+const HDR_TYPE = floatOK ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+
+// GPU tier heuristic: start conservative on integrated/software renderers, full detail on discrete GPUs.
+let rendererName = '';
+try {
+  const dbgExt = gl.getExtension('WEBGL_debug_renderer_info');
+  if (dbgExt) rendererName = String(gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) || '');
+} catch (e) { rendererName = ''; }
+const HIGH_GPU_RE = /(nvidia|geforce|rtx|gtx|quadro|apple|adreno|mali|radeon rx|radeon pro|arc)/i;
+const LOW_GPU_RE = /(intel|uhd|iris|radeon\(tm\) graphics|microsoft basic|swiftshader|llvmpipe|software)/i;
+const isLowGPU = Q.has('perf') ? Q.get('perf') === 'low' : (LOW_GPU_RE.test(rendererName) && !HIGH_GPU_RE.test(rendererName));
+const PIXEL_BUDGET = PIXEL_BUDGET_Q ?? (isLowGPU ? 1.05e6 : 3.2e6);
+
+function compileShader(type, src, label) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh) || '';
+    throw new Error(label + ' compile error: ' + log);
+  }
+  return sh;
+}
+
+const VS_FULL = `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+  vUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
+
+function createPass(fsSrc, label) {
+  const vs = compileShader(gl.VERTEX_SHADER, VS_FULL, label + '.vs');
+  const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc, label + '.fs');
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(label + ' link error: ' + (gl.getProgramInfoLog(prog) || ''));
+  gl.deleteShader(vs); gl.deleteShader(fs);
+  const u = Object.create(null);
+  const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(prog, i);
+    if (!info) continue;
+    const loc = gl.getUniformLocation(prog, info.name);
+    if (loc !== null) {
+      u[info.name] = loc;
+      const base = info.name.replace(/\[0\]$/, '');
+      if (!(base in u)) u[base] = loc;
+    }
+  }
+  return { prog, u, label };
+}
+function U(pass, name) { return pass.u[name] ?? null; }
+function usePass(pass) { gl.useProgram(pass.prog); }
+
+// ---------------------------------------------------------------------------
+//  SHADERS
+// ---------------------------------------------------------------------------
+const SCENE_FS = String.raw`#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform vec2 uRes;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform float uTanHalf;
+uniform float uAspect;
+uniform mat3 uW2O;
+uniform vec3 uSpotC[__NSPOTS__];
+uniform vec3 uSpotE1[__NSPOTS__];
+uniform vec4 uSpotP[__NSPOTS__];
+uniform vec4 uSpotQ[__NSPOTS__];
+uniform vec3 uArC[__NAR__];
+uniform vec3 uArE1[__NAR__];
+uniform float uArSigma[__NAR__];
+uniform float uArSeed[__NAR__];
+uniform float uArFlare[__NAR__];
+uniform vec4 uArchA[__NARCH__];
+uniform vec2 uArchB[__NARCH__];
+uniform vec4 uHedgeA[__NHEDGE__];
+uniform vec2 uHedgeB[__NHEDGE__];
+uniform float uPromPulse;
+
+const float PI = 3.14159265359;
+const float F_GRAN = 222.0;
+
+// ------------------------------ noise --------------------------------------
+float hash13(vec3 p3) {
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec3 hash33(vec3 p3) {
+  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+float vnoise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  vec3 u = f*f*f*(f*(f*6.0 - 15.0) + 10.0);
+  float n000 = hash13(i);
+  float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+  float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+  float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+  float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+  float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+  float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+  float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+  float nx00 = mix(n000, n100, u.x);
+  float nx10 = mix(n010, n110, u.x);
+  float nx01 = mix(n001, n101, u.x);
+  float nx11 = mix(n011, n111, u.x);
+  float nxy0 = mix(nx00, nx10, u.y);
+  float nxy1 = mix(nx01, nx11, u.y);
+  return mix(nxy0, nxy1, u.z) * 2.0 - 1.0;
+}
+// 3D cellular noise: (F1, F2, random id)
+vec4 voro(vec3 x) {
+  vec3 n = floor(x);
+  vec3 f = fract(x);
+  float f1 = 9.0;
+  float f2 = 9.0;
+  float id = 0.0;
+  for (int k = -1; k <= 1; k++) {
+    for (int j = -1; j <= 1; j++) {
+      for (int i = -1; i <= 1; i++) {
+        vec3 g = vec3(float(i), float(j), float(k));
+        vec3 o = hash33(n + g);
+        vec3 r = g + o - f;
+        float d = dot(r, r);
+        if (d < f1) {
+          f2 = f1;
+          f1 = d;
+          id = hash13(n + g + 37.19);
+        } else if (d < f2) {
+          f2 = d;
+        }
+      }
+    }
+  }
+  return vec4(sqrt(f1), sqrt(f2), id, 0.0);
+}
+
+// --------------------------- blackbody colour -------------------------------
+// CIE xy Planckian locus (Kim et al.) -> linear sRGB, peak-normalised.
+vec3 blackbody(float T) {
+  T = clamp(T, 1000.0, 40000.0);
+  float t = 1.0 / T;
+  float t2 = t * t;
+  float t3 = t2 * t;
+  float x;
+  if (T < 4000.0) {
+    x = -0.2661239e9 * t3 - 0.2343589e6 * t2 + 0.8776956e3 * t + 0.179910;
+  } else {
+    x = -3.0258469e9 * t3 + 2.1070379e6 * t2 + 0.2226347e3 * t + 0.240390;
+  }
+  float x2 = x * x;
+  float x3 = x2 * x;
+  float y;
+  if (T < 2222.0) {
+    y = -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683;
+  } else if (T < 4000.0) {
+    y = -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867;
+  } else {
+    y = 3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483;
+  }
+  float X = x / y;
+  float Z = (1.0 - x - y) / y;
+  vec3 rgb = vec3(
+    3.2404542 * X - 1.5371385 - 0.4985314 * Z,
+    -0.9692660 * X + 1.8760108 + 0.0415560 * Z,
+    0.0556434 * X - 0.2040259 + 1.0572252 * Z
+  );
+  rgb = max(rgb, vec3(0.0));
+  return rgb / max(max(rgb.r, rgb.g), max(rgb.b, 1e-5));
+}
+
+// Photospheric radiance: Planck colour x Stefan-Boltzmann intensity, framed by a
+// warm solar-filter white balance. Very hot plasma loses the filter tint.
+vec3 solarRadiance(float T) {
+  vec3 bb = blackbody(T);
+  float I = pow(clamp(T / 5778.0, 0.0, 9.0), 4.0);
+  float hot = smoothstep(6900.0, 11000.0, T);
+  vec3 tint = mix(vec3(1.0, 0.36, 0.10), vec3(0.88, 0.96, 1.10), hot);
+  return bb * I * tint;
+}
+
+// ------------------------------- starfield ----------------------------------
+vec3 starField(vec3 rd, float t) {
+  vec3 ad = abs(rd);
+  float face;
+  vec2 uv;
+  if (ad.x >= ad.y && ad.x >= ad.z) {
+    uv = rd.yz / ad.x;
+    face = rd.x > 0.0 ? 1.0 : 2.0;
+  } else if (ad.y >= ad.z) {
+    uv = rd.xz / ad.y;
+    face = rd.y > 0.0 ? 3.0 : 4.0;
+  } else {
+    uv = rd.xy / ad.z;
+    face = rd.z > 0.0 ? 5.0 : 6.0;
+  }
+  vec2 g = uv * 58.0 + 128.0;
+  vec2 id = floor(g);
+  vec2 f = fract(g);
+  vec3 r = hash33(vec3(id, face * 17.0 + 3.0));
+  vec3 r2 = hash33(vec3(id.yx + 11.3, face * 7.0 + 1.0));
+  float present = step(0.915, r2.x);
+  vec2 pos = vec2(0.27) + 0.46 * r.xy;
+  vec2 dv = f - pos;
+  float mag = pow(r.z, 3.0);
+  float sig = 0.027 * (0.65 + 0.7 * mag);
+  float star = exp(-dot(dv, dv) / (sig * sig)) * present * (0.15 + 1.85 * mag * mag);
+  star *= 0.8 + 0.2 * sin(t * (1.2 + 2.5 * r.x) + r.y * 23.0);
+  vec3 sc = mix(vec3(0.82, 0.90, 1.0), vec3(1.0, 0.89, 0.74), step(0.62, r.y));
+  return sc * star * 1.3;
+}
+
+// ------------------------------- corona -------------------------------------
+vec3 corona(vec2 dir, float h, float t) {
+  float hh = max(h, 0.0);
+  // long streamer lobes around the limb, gently swept sideways with altitude like wind-blown helmets
+  float bend = 0.62 * (1.0 - exp(-0.95 * hh)) + 0.08 * hh / (1.0 + hh);
+  float cb = cos(bend), sb = sin(bend);
+  vec2 dirb = vec2(dir.x * cb - dir.y * sb, dir.x * sb + dir.y * cb);
+  float l1 = vnoise(vec3(dirb * 4.4 + vec2(0.3, 0.7), 0.2 + hh * 0.10 + t * 0.0012));
+  float l2 = vnoise(vec3(dirb * 9.2 + vec2(4.7, 1.9), 0.8 + hh * 0.14 + t * 0.0020));
+  float l3 = vnoise(vec3(dirb * 18.5 + vec2(9.1, 3.3), 1.7 + hh * 0.20 - t * 0.0025));
+  float l4 = vnoise(vec3(dirb * 36.0 + vec2(2.3, 8.7), 3.1 + hh * 0.28 + t * 0.0030));
+  float sRaw = 0.22 * l1 + 0.27 * l2 + 0.28 * l3 + 0.23 * l4;
+  float stream = smoothstep(-0.16, 0.56, sRaw);
+  float coreS = smoothstep(0.08, 0.60, sRaw);
+  // fine radial ray strands: rapid azimuthal variation, slow radial variation = elongated striations
+  float r1 = 0.5 + 0.5 * vnoise(vec3(dir * 27.0 + vec2(1.8, 3.6), 0.5 + hh * 0.45 + t * 0.0025));
+  float r2 = 0.5 + 0.5 * vnoise(vec3(dir * 61.0 + vec2(6.4, 0.9), 2.8 + hh * 0.60 - t * 0.0035));
+  float r3 = 0.5 + 0.5 * vnoise(vec3(dir * 127.0 + vec2(4.1, 7.2), 5.2 + hh * 0.80 + t * 0.0045));
+  float strand = smoothstep(0.20, 0.80, 0.45 * r1 + 0.35 * r2 + 0.20 * r3);
+  float breaks = 0.5 + 0.5 * vnoise(vec3(dir * 41.0 + vec2(2.2, 8.1), 1.7 + hh * 1.4 + t * 0.003));
+  float tex = (0.32 + 0.68 * strand) * (0.62 + 0.38 * breaks);
+  float fine = 0.46 * r1 + 0.34 * r2 + 0.20 * r3;
+  // feathery chromospheric spicules
+  float sp1 = 0.5 + 0.5 * vnoise(vec3(dir * 36.0 + vec2(4.0, 9.0), 1.1 + hh * 2.2 + t * 0.022));
+  float sp2 = 0.5 + 0.5 * vnoise(vec3(dir * 84.0 + vec2(2.0, 5.0), 4.0 + hh * 4.5 - t * 0.034));
+  float sp3 = 0.5 + 0.5 * vnoise(vec3(dir * 178.0 + vec2(5.0, 1.0), 2.0 + hh * 6.0 + t * 0.048));
+  float fringe = 0.34 * sp1 + 0.36 * sp2 + 0.30 * sp3;
+
+  vec3 cEdge  = vec3(1.40, 0.19, 0.030);
+  vec3 cInner = vec3(1.35, 0.42, 0.10);
+  vec3 cGold  = vec3(1.25, 0.50, 0.16);
+  vec3 cPale  = vec3(1.28, 0.67, 0.34);
+
+  float eFringe = exp(-hh / 0.011) * (0.18 + 0.82 * fringe * fringe);
+  float eInner = exp(-hh / 0.034) * (0.45 + 0.55 * fine);
+  float eMid = (0.30 + 0.70 * stream) * exp(-hh / 0.078) * (0.30 + 0.70 * tex);
+  float eHalo = (0.30 + 0.70 * stream) * exp(-hh / 0.30) * (0.28 + 0.72 * tex) * (0.55 + 0.45 * coreS);
+  float eHelmet = coreS * exp(-hh / mix(0.22, 0.56, coreS)) * (0.22 + 0.78 * tex) * (0.55 + 0.45 * strand);
+  float eFar = coreS * exp(-hh / 0.68) * (0.22 + 0.78 * tex) * 0.50;
+
+  vec3 col = vec3(0.0);
+  col += cEdge * eFringe * 1.30;
+  col += cInner * (eInner * 0.46 + eMid * 0.34);
+  col += mix(cGold, cPale, smoothstep(0.08, 0.50, hh)) * (eHelmet * 0.44 + eHalo * 0.34 + eFar * 0.20);
+  return col;
+}
+
+// ----------------------------- prominences ----------------------------------
+vec3 archDensity(vec4 A, vec2 B, float theta, float h, float t) {
+  float dth = atan(sin(theta - A.x), cos(theta - A.x));
+  float u = dth / A.y;
+  if (abs(u) > 0.999) return vec3(0.0);
+  float s2 = max(1.0 - u * u, 0.0);
+  float hp = 1.0 + 0.24 * uPromPulse;
+  // uneven, slightly leaning loop top instead of a perfect arc
+  float shapeN = vnoise(vec3(u * 2.3 + B.x, 0.2, t * 0.017 + B.x));
+  float shapeN2 = vnoise(vec3(u * 5.1 - B.x, 1.4, t * 0.025));
+  float hc = A.z * hp * pow(s2, 0.62) * (1.0 + 0.17 * shapeN + 0.06 * shapeN2 + 0.10 * u);
+  float sig = A.w * (0.42 + 0.68 * pow(s2, 0.30));
+  float y = (h - hc) / sig;                 // transverse coordinate across the loop
+  float core = exp(-y * y);
+  // anisotropic strand field wrapped along the magnetic loop
+  float nA = vnoise(vec3(u * 3.8 + B.x * 2.0 - t * 0.022, y * 3.4 + u * 0.9 + B.x, B.x + t * 0.012));
+  float nB = vnoise(vec3(u * 12.5 + B.x - t * 0.034, y * 8.5 + u * 2.1, B.x * 1.9 - t * 0.018));
+  float nC = vnoise(vec3(u * 31.0 + 3.0, y * 19.0, t * 0.035 + B.x));
+  float nD = vnoise(vec3(u * 72.0 + 5.0, y * 41.0, t * 0.050 - B.x));
+  float clump = smoothstep(-0.42, 0.42, 0.62 * nA + 0.38 * nB);
+  float ridge = nB * 0.78 + nC * 0.46 + nD * 0.22;
+  float thread = exp(-(ridge * ridge) / 0.070);   // bright iso-contours = plasma threads
+  float grain = 0.70 + 0.58 * vnoise(vec3(u * 46.0 + B.x, y * 25.0, t * 0.055 - B.x));
+  float knots = smoothstep(-0.15, 0.50, vnoise(vec3(u * 15.0 - B.x, y * 7.0 + B.x, 2.5 + t * 0.040)));
+  float dens = core * (0.16 + 0.68 * clump) * (0.26 + 0.86 * thread) * grain * (0.55 + 0.45 * knots);
+  dens += 0.25 * exp(-y * y / 4.2) * smoothstep(-0.22, 0.45, 0.7 * nA + 0.3 * nB) * (0.50 + 0.50 * thread);
+  float ends = smoothstep(1.0, 0.74, abs(u));
+  float foot = pow(u * u, 3.0);
+  // dense, brighter legs rooted at the limb
+  dens *= 1.0 + 1.15 * foot * exp(-pow((h - 0.012) / 0.035, 2.0));
+  dens *= ends * smoothstep(-0.002, 0.003, h);
+  return vec3(max(dens, 0.0) * B.y, hc, foot * ends);
+}
+
+// Dense hedgerow curtain: vertical plasma threads rooted on the limb, ragged crown,
+// density falls smoothly toward an irregular top envelope.
+vec3 hedgeDensity(vec4 A, vec2 B, float theta, float h, float t) {
+  float dth = atan(sin(theta - A.x), cos(theta - A.x));
+  float u = dth / A.y;
+  if (abs(u) > 1.0) return vec3(0.0);
+  float hp = 1.0 + 0.26 * uPromPulse;
+  float env = pow(max(1.0 - u * u, 0.0), 0.50);
+  float topN = 0.80 + 0.24 * vnoise(vec3(u * 3.2 + B.x, 0.2, t * 0.016 + B.x))
+                    + 0.10 * vnoise(vec3(u * 8.5 - B.x, 1.7, t * 0.030))
+                    + 0.15 * vnoise(vec3(u * 49.0 + B.x, 0.9, t * 0.030 + B.x))
+                    + 0.09 * vnoise(vec3(u * 113.0, 2.4, t * 0.040 - B.x));
+  float topH = A.z * hp * env * topN;
+  if (topH < 1e-4) return vec3(0.0);
+  float dn = h / topH;
+  if (dn > 1.05) return vec3(0.0);
+  // vertical plasma columns: lean and bend with height, fast variation in azimuth
+  float shear = dn * (0.075 * vnoise(vec3(u * 2.4 + B.x, 0.6, 0.1 + t * 0.010)) + 0.016 * sin(u * 11.0 + B.x + dn * 4.0));
+  float uw = u + shear;
+  float w1 = vnoise(vec3(uw * 16.0 + B.x, dn * 2.6 + B.x, 0.3 + t * 0.020));
+  float w2 = vnoise(vec3(uw * 39.0 + 3.0, dn * 4.2 + u * 2.0, B.x * 1.7 - t * 0.022));
+  float w3 = vnoise(vec3(uw * 86.0 + 7.0, dn * 6.4, 2.6 + t * 0.030 + B.x));
+  float w4 = vnoise(vec3(uw * 170.0 + 1.0, dn * 9.0, 4.4 - t * 0.035));
+  float clump = smoothstep(-0.38, 0.42, 0.60 * w1 + 0.40 * w2);
+  float ridge = exp(-pow((w2 * 0.72 + w3 * 0.42 + w4 * 0.20) / 0.34, 2.0));
+  float body = smoothstep(1.04, 0.68, dn);
+  float base = smoothstep(0.0, 0.004, h);
+  float dens = (0.20 + 0.78 * clump) * (0.28 + 0.96 * ridge);
+  dens += 0.26 * smoothstep(-0.10, 0.50, w1) * (0.60 + 0.40 * w2);
+  dens *= body * base;
+  dens *= 0.72 + 0.55 * exp(-h / 0.022);
+  return vec3(max(dens, 0.0) * B.x, topH, dn);
+}
+
+vec3 prominences(float theta, float h, float t) {
+  float sum = 0.0;
+  float hot = 0.0;
+  for (int i = 0; i < __NARCH__; i++) {
+    vec4 A = uArchA[i];
+    float dth = atan(sin(theta - A.x), cos(theta - A.x));
+    if (abs(dth) > A.y * 1.01) continue;
+    vec2 Bp = uArchB[i];
+    float aw = abs(Bp.y);
+    if (Bp.y < 0.0) {
+      if (uPromPulse < 0.01) continue;
+      aw *= smoothstep(0.03, 0.85, uPromPulse);
+    }
+    vec3 r = archDensity(A, vec2(Bp.x, aw), theta, h, t);
+    sum += r.x;
+    hot += r.x * exp(-h / max(A.z * 0.42, 0.015));
+  }
+  float hsum = 0.0;
+  float hhot = 0.0;
+  for (int i = 0; i < __NHEDGE__; i++) {
+    vec4 A = uHedgeA[i];
+    float dth = atan(sin(theta - A.x), cos(theta - A.x));
+    if (abs(dth) > A.y * 1.01) continue;
+    vec3 r = hedgeDensity(A, uHedgeB[i], theta, h, t);
+    hsum += r.x;
+    hhot += r.x * exp(-h / max(A.z * 0.50, 0.010));
+  }
+  if (sum + hsum <= 1e-5) return vec3(0.0);
+  vec3 cLoopDeep = vec3(1.42, 0.125, 0.040);
+  vec3 cLoopMid  = vec3(1.75, 0.345, 0.10);
+  vec3 cLoopHot  = vec3(1.92, 0.59, 0.19);
+  vec3 col = cLoopDeep * sum * 0.90 + cLoopMid * hot * 0.85 + cLoopHot * smoothstep(0.65, 2.0, sum) * 0.55;
+  // hedgerow plasma is cooler and redder than the hot loop arcade
+  col += vec3(1.28, 0.11, 0.032) * hsum * 0.48
+       + vec3(1.50, 0.24, 0.065) * hhot * 0.38
+       + vec3(1.80, 0.52, 0.16) * smoothstep(1.10, 2.60, hsum) * 0.24;
+  col *= 1.0 + 0.95 * uPromPulse;
+  return col;
+}
+
+// ------------------------------- atmosphere ---------------------------------
+vec3 atmosphere(vec3 ro, vec3 rd, float tca, float bimp, float t) {
+  float h = max(bimp - 1.0, 0.0);
+  vec3 cpt = ro + rd * tca;
+  vec3 nC = cpt / max(length(cpt), 1e-4);
+  vec2 dir = normalize(vec2(dot(nC, uCamRight), dot(nC, uCamUp)) + vec2(1e-5, 0.0));
+  float theta = atan(dir.y, dir.x);
+  vec3 col = corona(dir, h, t);
+  col += prominences(theta, h, t);
+  return col;
+}
+
+// ------------------------------- surface ------------------------------------
+vec3 surface(vec3 Pw, vec3 rd, float t) {
+  vec3 P = uW2O * Pw;
+  float mu = clamp(dot(Pw, -rd), 0.0, 1.0);
+
+  // time-evolving turbulent flow fields (three scales, in sun-fixed coordinates)
+  vec3 fA = vec3(
+    vnoise(P * 6.5 + vec3(0.0, t * 0.0011, 0.0)),
+    vnoise(P * 6.5 + vec3(7.3, 3.1, t * 0.0009)),
+    vnoise(P * 6.5 + vec3(2.1, t * 0.0010, 8.4)));
+  vec3 fB = vec3(
+    vnoise(P * 34.0 + vec3(t * 0.0060, 1.7, 0.0)),
+    vnoise(P * 34.0 + vec3(5.2, t * 0.0052, 2.3)),
+    vnoise(P * 34.0 + vec3(0.7, 4.4, t * 0.0065)));
+  vec3 fC = vec3(
+    vnoise(P * 118.0 + vec3(0.0, t * 0.030, 3.1)),
+    vnoise(P * 118.0 + vec3(7.7, 0.0, t * 0.026)),
+    vnoise(P * 118.0 + vec3(t * 0.028, 5.1, 0.3)));
+
+  // --- convection granulation: two layers of domain-warped 3D cellular noise
+  vec3 q1 = P * F_GRAN + fA * 4.2 + fB * 1.15 + fC * 0.28;
+  vec4 v1 = voro(q1);
+  float d1 = v1.y - v1.x;
+  float lane1 = smoothstep(0.018, 0.130, d1);
+  float dome1 = 1.0 - smoothstep(0.045, 0.480, v1.x);
+  float rnd = v1.z;
+
+  vec3 q2 = P * (F_GRAN * 2.08) + fA * 7.0 + fB * 2.0 + fC * 0.70 + vec3(11.7, 3.3, 8.1);
+  vec4 v2 = voro(q2);
+  float d2 = v2.y - v2.x;
+  float lane2 = smoothstep(0.018, 0.140, d2);
+  float dome2 = 1.0 - smoothstep(0.05, 0.46, v2.x);
+
+  // dome-shaped, rounded granules with crisp dark lanes; smaller secondary granules fill the lanes
+  float heat1 = lane1 * (0.52 + 0.48 * dome1) * (0.86 + 0.26 * (rnd - 0.5));
+  float heat2 = lane2 * (0.55 + 0.45 * dome2) * (0.80 + 0.30 * (v2.z - 0.5));
+  float heatG = max(heat1, heat2 * 0.56);
+  float g1 = lane1 * dome1;
+
+  // fine granule turbulence
+  vec3 pf = P * (F_GRAN * 3.3) + fC * 1.5 + vec3(0.0, 0.0, t * 0.06);
+  float fine = (vnoise(pf) + 0.5 * vnoise(pf * 2.07 + vec3(3.1, 1.7, 5.2))) / 1.5;
+  float micro = vnoise(P * (F_GRAN * 7.2) + fC * 2.0 + vec3(1.7, 0.0, t * 0.09));
+  float micro2 = vnoise(P * (F_GRAN * 11.0) + fC * 1.8 + vec3(0.0, 3.0, t * 0.14));
+
+  // supergranular network and broad brightness modulation
+  vec3 ps = P * 20.0 + fA * 1.1 + vec3(0.0, 0.0, 4.1);
+  float sn = vnoise(ps) + 0.5 * vnoise(ps * 2.1 + vec3(1.7, 3.1, 0.4));
+  float net = exp(-pow(sn / 0.18, 2.0));
+  float sgBroad = vnoise(P * 9.0 + fA * 2.0 + vec3(2.0, 0.0, t * 0.001));
+
+  // photospheric temperature in Kelvin (Teff 5778 K: hot dome cores, cool lanes)
+  float T = mix(4250.0, 6720.0, clamp(heatG, 0.0, 1.0) * (0.94 + 0.06 * dome1));
+  T += 300.0 * fine * (0.20 + 0.80 * dome1) * lane1;
+  T += 170.0 * micro * (0.15 + 0.85 * lane1);
+  T += 220.0 * micro2 * dome1 * lane1;
+  T += 230.0 * smoothstep(0.50, 0.92, vnoise(pf * 1.37 + vec3(7.0, 2.0, 1.0))) * dome1 * lane1;
+  T += 250.0 * dome1 * dome1 * dome1 * lane1 * (0.45 + 0.55 * rnd);
+  T += 135.0 * sgBroad;
+  T += 130.0 * vnoise(P * 4.3 + fA * 2.4 + vec3(5.0, 2.0, t * 0.0008));
+  T += 150.0 * net * (1.0 - 0.45 * lane1);
+
+  // --- sunspots: umbra, filamentary penumbra, light bridges, umbral dots
+  float umbM = 0.0, penM = 0.0, penFil = 0.0, penFilW = 0.0, penR = 0.0;
+  float umbDot = 0.0, umbW = 0.0, brM = 0.0;
+
+  for (int i = 0; i < __NSPOTS__; i++) {
+    vec3 C = uSpotC[i];
+    float cd = dot(P, C);
+    if (cd < 0.94) continue;
+    vec3 E1 = uSpotE1[i];
+    vec2 q = vec2(dot(P, E1), dot(P, cross(C, E1))) / cd;
+    vec4 pp = uSpotP[i];   // radius, offset x, offset y, rotation
+    vec4 qq = uSpotQ[i];   // seed, ellipse stretch, light bridge, wobble amount
+    vec2 dd = q - pp.yz;
+    float cr = cos(pp.w), sr = sin(pp.w);
+    vec2 dr = vec2(cr * dd.x + sr * dd.y, -sr * dd.x + cr * dd.y);
+    dr.x /= qq.y;
+    float r0 = length(dr) / pp.x;
+    if (r0 > 1.36) continue;
+    float ang = atan(dr.y, dr.x);
+    float ca = cos(ang), sa = sin(ang);
+    float wn = 0.72 * vnoise(vec3(ca * 2.1 + qq.x, sa * 2.1, r0 * 0.9 + qq.x * 3.3 + t * 0.0010))
+             + 0.34 * vnoise(vec3(ca * 4.9 + 2.0, sa * 4.9 + qq.x, r0 * 1.7 + qq.x * 1.7 - t * 0.0012));
+    float asym = 0.055 * sin(ang * 2.0 + qq.x * 2.1) + 0.032 * sin(ang * 3.0 + qq.x * 4.3);
+    float rw = r0 * (1.0 + qq.w * wn + asym);
+
+    float uEdge = 0.44 + 0.035 * vnoise(vec3(ca * 3.4 + 7.0 + qq.x, sa * 3.4, rw * 2.0 + qq.x));
+    float uIn = smoothstep(uEdge + 0.075, uEdge - 0.055, rw);
+    float bridge = 0.0;
+    if (qq.z > 0.01) {
+      float lx = dr.x / pp.x, ly = dr.y / pp.x;
+      float bl = ly + 0.105 + 0.050 * sin(lx * 7.0 + qq.x * 2.0) + 0.018 * sin(lx * 17.0 + qq.x);
+      float bw = (0.040 + 0.032 * vnoise(vec3(lx * 3.0, qq.x, 2.0))) * max(qq.z, 0.25);
+      float brMod = 0.55 + 0.45 * vnoise(vec3(lx * 5.0 + qq.x, qq.x, 4.0 + t * 0.01));
+      bridge = exp(-pow(bl / max(bw, 0.012), 2.0)) * smoothstep(0.02, 0.14, rw) * smoothstep(0.50, 0.34, abs(lx)) * clamp(brMod, 0.0, 1.0);
+      uIn *= 1.0 - 0.96 * clamp(bridge, 0.0, 1.0);
+    }
+    float pOut = smoothstep(1.07, 0.88, rw);
+
+    // penumbral fibrils: thin, mostly radial plasma threads with broken bright heads
+    float fa = ang + 0.18 * wn + 0.085 * sin(rw * 3.2 + ang + qq.x);
+    float fA1 = 0.5 + 0.5 * vnoise(vec3(cos(fa) * 27.0 + qq.x, sin(fa) * 27.0, 0.8 + rw * 2.0 + qq.x * 2.7 + t * 0.0030));
+    float fA2 = 0.5 + 0.5 * vnoise(vec3(cos(fa + 0.16) * 57.0 + 4.0, sin(fa + 0.16) * 57.0 + qq.x, 2.1 + rw * 3.0 + t * 0.0045));
+    float fA3 = 0.5 + 0.5 * vnoise(vec3(cos(fa + 0.34) * 112.0 + 1.0, sin(fa + 0.34) * 112.0, 3.6 + rw * 4.2 + t * 0.006));
+    float fil = smoothstep(0.35, 0.80, 0.52 * fA1 + 0.33 * fA2 + 0.15 * fA3);
+    float head = 0.5 + 0.5 * vnoise(vec3(cos(fa) * 5.2 + 2.0, sin(fa) * 5.2, rw * 5.5 + qq.x * 1.9 + t * 0.0035));
+    float fib = (pow(fil, 1.20) + 0.26 * smoothstep(0.62, 0.90, fA2)) * (0.40 + 0.80 * head);
+
+    // umbral dots: hot convective specks inside the umbra
+    vec2 ud = dr / pp.x;
+    float udn = vnoise(vec3(ud * 27.0 + qq.x * 3.0, 0.5 + qq.x + t * 0.02))
+              + 0.55 * vnoise(vec3(ud * 57.0, 3.1 + qq.x * 2.0 + t * 0.03));
+    float dots = smoothstep(0.62, 1.04, udn);
+
+    penM = max(penM, pOut);
+    penFil += fib * pOut;
+    penFilW += pOut;
+    penR += rw * pOut;
+    umbM = max(umbM, uIn);
+    umbDot += dots * uIn;
+    umbW += uIn;
+    brM = max(brM, clamp(bridge, 0.0, 1.0) * smoothstep(1.00, 0.60, rw));
+  }
+
+  if (penM > 0.0) {
+    float ifib = clamp(penFil / max(penFilW, 1e-4), 0.0, 1.0);
+    float rN = clamp((penR / max(penFilW, 1e-4)) / 1.0, 0.0, 1.2);
+    float inner = 1.0 - smoothstep(0.44, 1.04, rN);
+    float penT = (4410.0 + 1760.0 * ifib) * (0.86 + 0.18 * inner) + 75.0 * fine;
+    float pm = smoothstep(0.0, 1.0, clamp(penM, 0.0, 1.0));
+    T = mix(T, penT, pm);
+  }
+  if (umbM > 0.0) {
+    float idots = clamp(umbDot / max(umbW, 1e-4), 0.0, 1.0);
+    float umbT = 3540.0 + 470.0 * idots + 70.0 * vnoise(P * 600.0 + vec3(1.7, 0.0, t * 0.01));
+    float um = smoothstep(0.0, 1.0, clamp(umbM, 0.0, 1.0));
+    T = mix(T, umbT, um);
+  }
+  if (brM > 0.0) {
+    float brT = 5500.0 + 430.0 * fine + 280.0 * (rnd - 0.5);
+    T = mix(T, brT, clamp(brM, 0.0, 1.0));
+  }
+
+  // --- magnetic active regions: faculae, bright points and flare ribbons
+  float arHalo = 0.0;
+  float flareGlow = 0.0;
+  vec3 flareEmit = vec3(0.0);
+  for (int j = 0; j < __NAR__; j++) {
+    vec3 C = uArC[j];
+    float cdj = dot(P, C);
+    float ang2 = 2.0 * (1.0 - cdj);
+    float sig = uArSigma[j];
+    float hal = exp(-ang2 / (sig * sig));
+    arHalo += hal;
+    float pj = uArFlare[j];
+    flareGlow += hal * pj;
+    if (pj > 0.001 && cdj > 0.90) {
+      vec3 E1 = uArE1[j];
+      vec2 q = vec2(dot(P, E1), dot(P, cross(C, E1))) / cdj;
+      float sd = uArSeed[j];
+      // two thin chromospheric ribbons wrapping around the leading sunspot, broken into fine kernels
+      vec2 rel = q - vec2(-0.004, 0.004);
+      float rr = length(rel);
+      float aa = atan(rel.y, rel.x);
+      float wvA = 0.0105 + 0.0045 * (0.5 + 0.5 * vnoise(vec3(cos(aa) * 7.0 + sd, sin(aa) * 7.0, 1.0)));
+      float wvB = 0.0095 + 0.0045 * (0.5 + 0.5 * vnoise(vec3(cos(aa) * 7.0 + sd + 2.0, sin(aa) * 7.0, 2.0)));
+      float rA0 = rr - (0.084 + 0.006 * sin(aa * 6.0 + sd * 2.0) + 0.002 * sin(aa * 17.0));
+      float rB0 = rr - (0.081 + 0.006 * sin(aa * 5.0 + sd * 3.0) + 0.002 * sin(aa * 15.0 + sd));
+      float winA = smoothstep(2.74, 2.18, aa) * smoothstep(0.34, 0.82, aa);
+      float winB = smoothstep(-0.34, -0.82, aa) * smoothstep(-2.74, -2.18, aa);
+      float arcA = exp(-rA0 * rA0 / (wvA * wvA)) * winA;
+      float arcB = exp(-rB0 * rB0 / (wvB * wvB)) * winB;
+      float ribsA = smoothstep(-0.15, 0.52, 0.60 * vnoise(vec3(cos(aa) * 9.0 + sd, sin(aa) * 9.0, 0.3 + t * 0.22 + sd))
+                                          + 0.40 * vnoise(vec3(cos(aa) * 22.0, sin(aa) * 22.0, 2.5 + sd)));
+      float ribsB = smoothstep(-0.15, 0.52, 0.60 * vnoise(vec3(cos(aa) * 8.0 + sd + 4.0, sin(aa) * 8.0, 1.3 + t * 0.20))
+                                          + 0.40 * vnoise(vec3(cos(aa) * 21.0 + 2.0, sin(aa) * 21.0, 4.0 + sd)));
+      float glowG = 0.35 + 0.65 * smoothstep(0.08, 0.72, heatG * 0.7 + dome1 * 0.3);
+      float ribbon = arcA * (0.30 + 0.70 * ribsA) * glowG + 0.9 * arcB * (0.30 + 0.70 * ribsB) * glowG;
+      // flare heating turns the granules inside both ribbons white-hot rather than painting solid lines
+      T += ribbon * pj * 3100.0;
+      flareEmit += (vec3(0.42, 0.47, 0.58) * ribbon + vec3(0.16, 0.06, 0.02) * (arcA + arcB) * (0.25 + 0.50 * ribsA)) * pj;
+    }
+  }
+  arHalo = clamp(arHalo, 0.0, 1.4);
+  if (arHalo > 0.001) {
+    float patchN = smoothstep(-0.35, 0.35, vnoise(P * 17.0 + fA * 1.3 + vec3(1.3, 4.2, 0.0)));
+    arHalo *= 0.45 + 0.55 * patchN;
+    float fn = 0.55 * vnoise(P * 64.0 + fB * 0.9 + vec3(3.1, 0.0, t * 0.025))
+             + 0.45 * vnoise(P * 148.0 + fC * 0.7 + vec3(0.0, 1.7, 0.0));
+    float fac = smoothstep(0.00, 0.55, fn);
+    float laneW = 1.0 - 0.80 * g1;
+    T += arHalo * laneW * (125.0 * fac + 45.0) * (0.80 + 0.20 * smoothstep(0.0, 0.55, 1.0 - mu));
+    // fine facular bright points concentrated in the lanes
+    float bpN = 0.65 * vnoise(P * 112.0 + fB * 1.1 + vec3(5.0, 0.0, t * 0.025))
+              + 0.35 * vnoise(P * 240.0 + fC + vec3(0.0, 2.0, 0.0));
+    T += arHalo * smoothstep(0.42, 0.82, bpN) * laneW * 700.0;
+  }
+  // global magnetic bright points in intergranular lanes
+  float gp = smoothstep(0.72, 0.95, vnoise(P * 74.0 + fB * 1.3 + vec3(4.0, 0.0, t * 0.03)));
+  T += gp * (1.0 - 0.8 * g1) * 380.0;
+
+  // --- a cool, sinuous chromospheric filament snaking across the leading active region
+  if (dot(P, uArC[0]) > 0.88) {
+    vec3 C0 = uArC[0];
+    vec3 E10 = uArE1[0];
+    vec2 fq = vec2(dot(P, E10), dot(P, cross(C0, E10))) / dot(P, C0);
+    float fx = fq.x - 0.005;
+    float fy = 0.140 - 0.55 * fx * fx + 0.022 * sin(fx * 12.0 + 0.5) + 0.007 * sin(fx * 29.0 + 1.2) + 0.003 * sin(fx * 57.0);
+    float fw = 0.0076 + 0.0036 * vnoise(vec3(fx * 14.0, 0.5, 2.2));
+    float fd = (fq.y - fy) / max(fw, 0.0040);
+    float fenv = exp(-fd * fd) * smoothstep(0.200, 0.135, abs(fx));
+    float fthread = 0.54 + 0.46 * smoothstep(-0.35, 0.40, 0.55 * vnoise(vec3(fx * 28.0 + 2.0, fd * 1.5, 4.0 + t * 0.02))
+                                                            + 0.45 * vnoise(vec3(fx * 64.0, fd * 2.8, 9.0 + t * 0.03)));
+    float fcore = smoothstep(-0.45, 0.15, vnoise(vec3(fx * 21.0 + 5.0, fd * 2.0, 7.0)));
+    float filAbs = fenv * fthread * (0.50 + 0.50 * fcore);
+    T *= 1.0 - 0.35 * filAbs;
+  }
+
+  // --- limb darkening from a grey-atmosphere Eddington-Barbier relation
+  float limbF = pow(clamp(0.6 * (mu + 0.66667), 0.0, 1.0), 0.25);
+  float Tobs = T * limbF;
+  vec3 col = solarRadiance(Tobs);
+  col *= vec3(1.0, 1.0 - 0.07 * (1.0 - mu), 1.0 - 0.20 * (1.0 - mu));
+
+  // flare ribbons are hot, optically thin and less limb-darkened; the whole region glows faintly
+  col += flareEmit * (0.60 + 0.40 * smoothstep(0.0, 0.5, mu));
+  col += vec3(0.90, 0.42, 0.16) * clamp(flareGlow, 0.0, 1.2) * 0.10;
+
+  // chromosphere / spicule haze just inside the optical limb
+  float rim = smoothstep(0.20, 0.0, mu);
+  float sp = 0.50 + 0.34 * vnoise(P * 125.0 + vec3(0.0, 0.0, t * 0.12))
+                  + 0.16 * vnoise(P * 260.0 + vec3(5.0, 1.0, t * 0.18));
+  vec3 chromo = mix(vec3(1.30, 0.20, 0.035), vec3(1.50, 0.40, 0.10), smoothstep(0.2, 0.8, sp));
+  col += chromo * (rim * rim) * (0.25 + 0.75 * sp) * 0.62;
+  return col;
+}
+
+// --------------------------------- main -------------------------------------
+void main() {
+  vec2 ndc = (gl_FragCoord.xy / uRes) * 2.0 - 1.0;
+  vec3 rd = normalize(uCamFwd + uCamRight * (ndc.x * uAspect * uTanHalf) + uCamUp * (ndc.y * uTanHalf));
+  vec3 ro = uCamPos;
+  float dCam = length(ro);
+  float tca = -dot(ro, rd);
+  float b2 = max(dot(ro, ro) - tca * tca, 0.0);
+  float bimp = sqrt(b2);
+  float pix = 2.0 * uTanHalf / uRes.y;
+  float eps = max(1.35 * dCam * pix, 0.0005);
+
+  float cov = 0.0;
+  if (tca > 0.0) cov = smoothstep(1.0 + eps, 1.0 - eps, bimp);
+
+  vec3 col = vec3(0.0);
+  col += starField(rd, uTime) * (1.0 - 0.85 * cov);
+
+  if (tca > 0.0 && cov < 0.999) {
+    col += atmosphere(ro, rd, tca, max(bimp, 1.0), uTime);
+  }
+
+  if (cov > 0.0) {
+    float tHit = tca - sqrt(max(1.0 - b2, 0.0));
+    vec3 hitP = normalize(ro + rd * tHit);
+    vec3 sc = surface(hitP, rd, uTime);
+    col = mix(col, sc, cov);
+  }
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+`.replace(/__NSPOTS__/g, String(NSPOTS)).replace(/__NAR__/g, String(NAR)).replace(/__NARCH__/g, String(NARCH)).replace(/__NHEDGE__/g, String(NHEDGE));
+
+const BLOOM_DOWN_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+uniform float uPrefilter;
+uniform float uThreshold;
+uniform float uKnee;
+
+vec3 pre(vec3 c) {
+  if (uPrefilter < 0.5) return c;
+  float br = max(c.r, max(c.g, c.b));
+  float soft = clamp(br - uThreshold + uKnee, 0.0, 2.0 * uKnee);
+  soft = soft * soft / (4.0 * uKnee + 1e-4);
+  float contrib = max(soft, br - uThreshold) / max(br, 1e-4);
+  return c * max(contrib, 0.0);
+}
+
+vec3 tap(vec2 uv) { return pre(texture(uTex, uv).rgb); }
+
+void main() {
+  vec2 t = uTexel;
+  vec2 p = vUv;
+  vec3 outC = vec3(0.0);
+  vec3 E = tap(p);
+  vec3 A = tap(p + t * vec2(-2.0,  2.0));
+  vec3 B = tap(p + t * vec2( 0.0,  2.0));
+  vec3 C = tap(p + t * vec2( 2.0,  2.0));
+  vec3 D = tap(p + t * vec2(-2.0,  0.0));
+  vec3 F = tap(p + t * vec2( 2.0,  0.0));
+  vec3 G = tap(p + t * vec2(-2.0, -2.0));
+  vec3 H = tap(p + t * vec2( 0.0, -2.0));
+  vec3 I = tap(p + t * vec2( 2.0, -2.0));
+  vec3 J = tap(p + t * vec2(-1.0,  1.0));
+  vec3 K = tap(p + t * vec2( 1.0,  1.0));
+  vec3 L = tap(p + t * vec2(-1.0, -1.0));
+  vec3 M = tap(p + t * vec2( 1.0, -1.0));
+  outC = E * 0.125 + (A + C + G + I) * 0.03125 + (B + D + F + H) * 0.0625 + (J + K + L + M) * 0.125;
+  fragColor = vec4(outC, 1.0);
+}
+`;
+
+const BLOOM_UP_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uLow;
+uniform sampler2D uHigh;
+uniform vec2 uLowTexel;
+uniform float uLowW;
+uniform float uHighW;
+
+vec3 tent(sampler2D t, vec2 uv, vec2 tx) {
+  vec3 s = texture(t, uv).rgb * 4.0;
+  s += (texture(t, uv + vec2(-tx.x, 0.0)).rgb + texture(t, uv + vec2(tx.x, 0.0)).rgb
+      + texture(t, uv + vec2(0.0, tx.y)).rgb + texture(t, uv + vec2(0.0, -tx.y)).rgb) * 2.0;
+  s += texture(t, uv + vec2(-tx.x, tx.y)).rgb + texture(t, uv + vec2(tx.x, tx.y)).rgb
+     + texture(t, uv + vec2(-tx.x, -tx.y)).rgb + texture(t, uv + vec2(tx.x, -tx.y)).rgb;
+  return s * 0.0625;
+}
+
+void main() {
+  vec3 low = tent(uLow, vUv, uLowTexel) * uLowW;
+  vec3 high = texture(uHigh, vUv).rgb * uHighW;
+  fragColor = vec4(low + high, 1.0);
+}
+`;
+
+const COMPOSITE_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform sampler2D uBloom;
+uniform vec2 uRes;
+uniform float uTime;
+uniform float uExposure;
+uniform float uBloomStrength;
+uniform float uGrain;
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = vUv;
+  vec2 d = uv - 0.5;
+  float r2 = dot(d, d);
+  // subtle lateral chromatic aberration towards the corners
+  vec2 ca = d * r2 * 0.0024;
+  vec3 col;
+  col.r = texture(uScene, uv + ca).r;
+  col.g = texture(uScene, uv).g;
+  col.b = texture(uScene, uv - ca).b;
+
+  vec3 bloom = texture(uBloom, uv).rgb;
+  col += bloom * uBloomStrength;
+
+  col *= uExposure;
+  col = aces(col);
+  col = pow(max(col, 0.0), vec3(1.0 / 2.2));
+
+  // gentle finishing grade
+  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(vec3(luma), col, 1.065);
+  col = (col - 0.5) * 1.060 + 0.5;
+  // warm the highlights slightly, preserve deep blacks
+  col += vec3(0.012, 0.004, -0.006) * smoothstep(0.55, 0.95, luma);
+
+  // vignette
+  float r = length(d * vec2(uRes.x / uRes.y, 1.0)) / (0.5 * sqrt((uRes.x * uRes.x) / (uRes.y * uRes.y) + 1.0));
+  col *= mix(0.80, 1.0, smoothstep(1.0, 0.25, r));
+
+  // fine film grain + dither
+  float n = hash12(gl_FragCoord.xy + fract(uTime * 7.13) * 173.0) - 0.5;
+  col += n * uGrain * (1.0 - 0.55 * luma);
+  col += (hash12(gl_FragCoord.xy * 1.371 + 17.0) - 0.5) / 255.0;
+
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+`;
+
+let scenePass, downPass, upPass, compositePass;
+try {
+  scenePass = createPass(SCENE_FS, 'scene');
+  downPass = createPass(BLOOM_DOWN_FS, 'bloomDown');
+  upPass = createPass(BLOOM_UP_FS, 'bloomUp');
+  compositePass = createPass(COMPOSITE_FS, 'composite');
+} catch (err) {
+  App.error = String(err && err.message || err);
+  console.error(App.error);
+  return;
+}
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+gl.disable(gl.DEPTH_TEST);
+gl.disable(gl.BLEND);
+gl.disable(gl.CULL_FACE);
+
+// ---------------------------------------------------------------------------
+//  Render targets & resolution management
+// ---------------------------------------------------------------------------
+const N_BLOOM = 7;
+let RT = { scene: null, down: [], up: [], w: 0, h: 0 };
+let dynScale = FIXED_SCALE ?? (isLowGPU ? 0.84 : 1.0);
+const MIN_SCALE = isLowGPU ? 0.50 : 0.62;
+const canAdapt = FIXED_SCALE === null && !FROZEN;
+
+function makeTarget(w, h, filter) {
+  w = Math.max(1, w | 0); h = Math.max(1, h | 0);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, HDR_INTERNAL, w, h, 0, gl.RGBA, HDR_TYPE, null);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Framebuffer incomplete: 0x' + status.toString(16));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { tex, fbo, w, h };
+}
+function freeTarget(t) { if (!t) return; gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
+
+const baseSize = { w: 0, h: 0 };
+function computeBaseSize() {
+  const sw = Math.max(2, window.innerWidth), sh = Math.max(2, window.innerHeight);
+  const dprRaw = FIXED_DPR ?? Math.min(window.devicePixelRatio || 1, 2);
+  const rw = sw * dprRaw, rh = sh * dprRaw;
+  const fit = Math.sqrt(Math.min(1, PIXEL_BUDGET / Math.max(1, rw * rh)));
+  return { w: Math.max(2, Math.floor(rw * fit)), h: Math.max(2, Math.floor(rh * fit)) };
+}
+
+function rebuildTargets(w, h) {
+  w = Math.max(2, w | 0); h = Math.max(2, h | 0);
+  if (RT.scene) { freeTarget(RT.scene); RT.down.forEach(freeTarget); RT.up.forEach(freeTarget); }
+  RT = { scene: null, down: [], up: [], w, h };
+  RT.scene = makeTarget(w, h, gl.LINEAR);
+  let bw = Math.max(1, w >> 1), bh = Math.max(1, h >> 1);
+  for (let i = 0; i < N_BLOOM; i++) {
+    RT.down.push(makeTarget(bw, bh, gl.LINEAR));
+    if (i < N_BLOOM - 1) RT.up.push(makeTarget(bw, bh, gl.LINEAR));
+    bw = Math.max(1, bw >> 1); bh = Math.max(1, bh >> 1);
+  }
+  canvas.width = w; canvas.height = h;
+}
+
+function resize(force) {
+  const b = computeBaseSize();
+  baseSize.w = b.w; baseSize.h = b.h;
+  const w = Math.max(2, Math.round(b.w * dynScale)), h = Math.max(2, Math.round(b.h * dynScale));
+  if (!force && RT.w === w && RT.h === h) return false;
+  rebuildTargets(w, h);
+  return true;
+}
+try { resize(true); } catch (err) { App.error = String(err && err.message || err); console.error(App.error); return; }
+
+// ---------------------------------------------------------------------------
+//  Camera, interaction & solar state
+// ---------------------------------------------------------------------------
+const SUN_AXIS = norm3([0.0, 0.934, 0.357]);
+const ROT_SPEED = 0.0019; // rad/s — ~55 minute visual rotation
+const ZOOM_MIN = 0.70, ZOOM_MAX = 3.25;
+
+const CAM = {
+  userTheta: qNum('theta', 0), userPhi: qNum('phi', 0), zoom: qNum('zoom', 1.0), zoomTarget: qNum('zoom', 1.0),
+  velTheta: 0, velPhi: 0, dragging: false, resetting: false, shiftX: 0.44, shiftY: 0.05, baseD: 1.62, fov: 43 * DEG, tanHalf: Math.tan(43 * DEG / 2),
+  aspect: 16 / 9, portraitMix: 0,
+};
+
+function updateFraming() {
+  const a = Math.max(0.3, window.innerWidth / Math.max(1, window.innerHeight));
+  CAM.aspect = a;
+  const k = smoothstep(0.62, 1.28, a);
+  CAM.portraitMix = 1 - k;
+  CAM.baseD = mix(2.20, 1.58, k);
+  CAM.fov = mix(56.0, 43.0, k) * DEG;
+  CAM.tanHalf = Math.tan(CAM.fov * 0.5);
+  let limbFrac = mix(0.64, 0.57, k);
+  const halfWA = Math.atan(CAM.tanHalf * a);
+  const limbA = Math.asin(Math.min(0.99, 1.0 / CAM.baseD));
+  let shiftA = limbA - limbFrac * halfWA;
+  shiftA = Math.max(shiftA, 4.0 * DEG);
+  CAM.shiftX = CAM.baseD * Math.tan(shiftA) * (Q.has('shift') ? qNum('shift', 1) : 1);
+  CAM.shiftY = CAM.baseD * (Q.has('shifty') ? qNum('shifty', 0.034) : 0.034);
+}
+updateFraming();
+
+function rotAxis(axis, ang) {
+  const [x, y, z] = axis;
+  const c = Math.cos(ang), s = Math.sin(ang), t = 1 - c;
+  return [
+    t * x * x + c,     t * x * y - s * z, t * x * z + s * y,
+    t * x * y + s * z, t * y * y + c,     t * y * z - s * x,
+    t * x * z - s * y, t * y * z + s * x, t * z * z + c,
+  ];
+}
+
+function computeCamera(time) {
+  const autoTheta = 0.13 * (Math.sin(0.042 * time + 0.2) - Math.sin(0.2));
+  const autoPhi = 0.034 * (Math.sin(0.031 * time + 1.0) - Math.sin(1.0));
+  const autoZoom = 1.0 + 0.022 * Math.sin(0.024 * time);
+  const theta = CAM.userTheta + autoTheta;
+  const phi = clamp(CAM.userPhi + autoPhi, -1.18, 1.18);
+  const zoomCur = CAM.zoom * autoZoom;
+  const d = Math.max(1.09, CAM.baseD * zoomCur);
+  const cp = Math.cos(phi), sp = Math.sin(phi);
+  const dir = [cp * Math.sin(theta), sp, cp * Math.cos(theta)];
+  const pos = scale3(dir, d);
+  const f0 = scale3(dir, -1);
+  const r0 = norm3(cross3(f0, [0, 1, 0]));
+  const u0 = cross3(r0, f0);
+  const target = [r0[0] * CAM.shiftX + u0[0] * CAM.shiftY, r0[1] * CAM.shiftX + u0[1] * CAM.shiftY, r0[2] * CAM.shiftX + u0[2] * CAM.shiftY];
+  const fwd = norm3(sub3(target, pos));
+  const right = norm3(cross3(fwd, [0, 1, 0]));
+  const up = cross3(right, fwd);
+  return { pos, fwd, right, up };
+}
+
+let simTime = SIM_T0;
+let lastTick = performance.now();
+let autoStarted = performance.now();
+
+// pointer / touch / wheel controls
+const pointers = new Map();
+let pinchDist = 0;
+let lastTap = { t: 0, x: 0, y: 0 };
+let dragMoved = 0;
+
+function pointerIds() { return [...pointers.keys()]; }
+function pinchDistance() {
+  const ids = pointerIds();
+  if (ids.length < 2) return 0;
+  const a = pointers.get(ids[0]), b = pointers.get(ids[1]);
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, px: e.clientX, py: e.clientY });
+  if (pointers.size === 1) {
+    CAM.dragging = true; CAM.resetting = false; CAM.velTheta = 0; CAM.velPhi = 0; dragMoved = 0;
+    canvas.classList.add('dragging');
+    const now = performance.now();
+    if (e.pointerType === 'touch' && now - lastTap.t < 340 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 28) {
+      toggleZoom();
+      lastTap.t = 0;
+    } else if (e.pointerType === 'touch') {
+      lastTap = { t: now, x: e.clientX, y: e.clientY };
+    }
+  } else if (pointers.size === 2) {
+    pinchDist = pinchDistance();
+  }
+}, { passive: true });
+
+canvas.addEventListener('pointermove', (e) => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  p.px = p.x; p.py = p.y; p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1 && CAM.dragging) {
+    const dx = e.clientX - p.px, dy = e.clientY - p.py;
+    const scale = Math.min(1.0, 900 / Math.max(600, Math.min(window.innerWidth, window.innerHeight)));
+    const s = 0.0038 * scale;
+    CAM.userTheta -= dx * s;
+    CAM.userPhi += dy * s;
+    CAM.userPhi = clamp(CAM.userPhi, -1.15, 1.15);
+    CAM.velTheta = -dx * s * 0.75;
+    CAM.velPhi = dy * s * 0.75;
+    dragMoved += Math.abs(dx) + Math.abs(dy);
+  } else if (pointers.size === 2) {
+    const nd = pinchDistance();
+    if (pinchDist > 0 && nd > 0) {
+      CAM.zoomTarget = clamp(CAM.zoomTarget * (pinchDist / nd), ZOOM_MIN, ZOOM_MAX);
+    }
+    pinchDist = nd;
+  }
+}, { passive: true });
+
+function endPointer(e) {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    CAM.dragging = false;
+    canvas.classList.remove('dragging');
+    if (dragMoved > 6) { /* keep inertia */ } else { CAM.velTheta *= 0.3; CAM.velPhi *= 0.3; }
+  } else if (pointers.size === 1) {
+    pinchDist = 0;
+    const p = pointers.values().next().value;
+    p.px = p.x; p.py = p.y;
+  }
+}
+canvas.addEventListener('pointerup', endPointer, { passive: true });
+canvas.addEventListener('pointercancel', endPointer, { passive: true });
+canvas.addEventListener('lostpointercapture', endPointer, { passive: true });
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const delta = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaY;
+  CAM.zoomTarget = clamp(CAM.zoomTarget * Math.exp(delta * 0.00125), ZOOM_MIN, ZOOM_MAX);
+}, { passive: false });
+
+function toggleZoom() {
+  const atHome = CAM.zoomTarget < 1.45 && Math.abs(CAM.userTheta) < 0.22 && Math.abs(CAM.userPhi) < 0.20;
+  if (atHome) {
+    CAM.zoomTarget = 2.45;   // pull back to the full-disk view
+  } else {
+    CAM.zoomTarget = 1.0;    // glide back to the hero close-up and recentre
+    CAM.resetting = true; CAM.velTheta = 0; CAM.velPhi = 0;
+  }
+}
+canvas.addEventListener('dblclick', (e) => { e.preventDefault(); toggleZoom(); }, { passive: false });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); }, false);
+canvas.addEventListener('webglcontextrestored', () => { location.reload(); }, false);
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === '=' || e.key === '+') CAM.zoomTarget = clamp(CAM.zoomTarget * 0.9, ZOOM_MIN, ZOOM_MAX);
+  else if (e.key === '-' || e.key === '_') CAM.zoomTarget = clamp(CAM.zoomTarget * 1.1, ZOOM_MIN, ZOOM_MAX);
+  else if (e.key === 'ArrowLeft') CAM.userTheta += 0.06;
+  else if (e.key === 'ArrowRight') CAM.userTheta -= 0.06;
+  else if (e.key === 'ArrowUp') CAM.userPhi = clamp(CAM.userPhi - 0.05, -1.15, 1.15);
+  else if (e.key === 'ArrowDown') CAM.userPhi = clamp(CAM.userPhi + 0.05, -1.15, 1.15);
+});
+
+// ---------------------------------------------------------------------------
+//  Rendering
+// ---------------------------------------------------------------------------
+const POST = {
+  exposure: qNum('exposure', floatOK ? 0.60 : 0.92),
+  bloom: qNum('bloom', floatOK ? 0.13 : 0.17),
+  grain: qNum('grain', 0.018),
+  threshold: qNum('thr', floatOK ? 1.24 : 0.66),
+  knee: qNum('knee', 0.38),
+};
+const BLOOM_WEIGHTS = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+
+function bindTex(unit, tex, loc) {
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  if (loc) gl.uniform1i(loc, unit);
+}
+
+function renderScene(time) {
+  const cam = computeCamera(time);
+  const w2oRow = rotAxis(SUN_AXIS, -ROT_SPEED * time);
+  const w2oCol = new Float32Array([w2oRow[0], w2oRow[3], w2oRow[6], w2oRow[1], w2oRow[4], w2oRow[7], w2oRow[2], w2oRow[5], w2oRow[8]]);
+  ARS.forEach((a, i) => { AR_FLARE[i] = pulseAt(time, a.flare[0], a.flare[1], a.flare[2]); });
+  const promPulse = pulseAt(time, 9.5, 18.0, 64.0);
+
+  usePass(scenePass);
+  const L = (n) => U(scenePass, n);
+  gl.uniform2f(L('uRes'), RT.w, RT.h);
+  gl.uniform1f(L('uTime'), time);
+  gl.uniform3fv(L('uCamPos'), cam.pos);
+  gl.uniform3fv(L('uCamRight'), cam.right);
+  gl.uniform3fv(L('uCamUp'), cam.up);
+  gl.uniform3fv(L('uCamFwd'), cam.fwd);
+  gl.uniform1f(L('uTanHalf'), CAM.tanHalf);
+  gl.uniform1f(L('uAspect'), CAM.aspect);
+  gl.uniformMatrix3fv(L('uW2O'), false, w2oCol);
+  gl.uniform3fv(L('uSpotC'), SPOT_C);
+  gl.uniform3fv(L('uSpotE1'), SPOT_E1);
+  gl.uniform4fv(L('uSpotP'), SPOT_P);
+  gl.uniform4fv(L('uSpotQ'), SPOT_Q);
+  gl.uniform3fv(L('uArC'), AR_C);
+  gl.uniform3fv(L('uArE1'), AR_E1);
+  gl.uniform1fv(L('uArSigma'), AR_SIG);
+  gl.uniform1fv(L('uArSeed'), AR_SEED);
+  gl.uniform1fv(L('uArFlare'), AR_FLARE);
+  gl.uniform4fv(L('uArchA'), ARCH_A);
+  gl.uniform2fv(L('uArchB'), ARCH_B);
+  gl.uniform4fv(L('uHedgeA'), HEDGE_A);
+  gl.uniform2fv(L('uHedgeB'), HEDGE_B);
+  gl.uniform1f(L('uPromPulse'), promPulse);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, RT.scene.fbo);
+  gl.viewport(0, 0, RT.w, RT.h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  return { promPulse };
+}
+
+function renderBloom() {
+  // prefiltered downsample chain
+  usePass(downPass);
+  let src = RT.scene;
+  for (let i = 0; i < N_BLOOM; i++) {
+    const dst = RT.down[i];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+    gl.viewport(0, 0, dst.w, dst.h);
+    bindTex(0, src.tex, U(downPass, 'uTex'));
+    gl.uniform2f(U(downPass, 'uTexel'), 1 / src.w, 1 / src.h);
+    gl.uniform1f(U(downPass, 'uPrefilter'), i === 0 ? 1.0 : 0.0);
+    gl.uniform1f(U(downPass, 'uThreshold'), POST.threshold);
+    gl.uniform1f(U(downPass, 'uKnee'), POST.knee);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    src = dst;
+  }
+  // progressive tent upsample: acc = lowWeight * tent(lower) + highWeight * downsample_i
+  usePass(upPass);
+  let low = RT.down[N_BLOOM - 1];
+  for (let i = N_BLOOM - 2; i >= 0; i--) {
+    const high = RT.down[i];
+    const dst = RT.up[i];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+    gl.viewport(0, 0, dst.w, dst.h);
+    bindTex(0, low.tex, U(upPass, 'uLow'));
+    bindTex(1, high.tex, U(upPass, 'uHigh'));
+    gl.uniform2f(U(upPass, 'uLowTexel'), 1 / low.w, 1 / low.h);
+    gl.uniform1f(U(upPass, 'uLowW'), 1.0);
+    gl.uniform1f(U(upPass, 'uHighW'), BLOOM_WEIGHTS[i]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    low = dst;
+  }
+}
+
+function renderComposite(time) {
+  usePass(compositePass);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, RT.w, RT.h);
+  bindTex(0, RT.scene.tex, U(compositePass, 'uScene'));
+  bindTex(1, RT.up[0].tex, U(compositePass, 'uBloom'));
+  gl.uniform2f(U(compositePass, 'uRes'), RT.w, RT.h);
+  gl.uniform1f(U(compositePass, 'uTime'), time);
+  gl.uniform1f(U(compositePass, 'uExposure'), POST.exposure);
+  gl.uniform1f(U(compositePass, 'uBloomStrength'), POST.bloom);
+  gl.uniform1f(U(compositePass, 'uGrain'), POST.grain);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function drawFrame(time) {
+  const info = renderScene(time);
+  renderBloom();
+  renderComposite(time);
+  App.lastPromPulse = info.promPulse;
+}
+
+const perf = { ema: 16.7, slow: 0, fast: 0, start: performance.now(), last: performance.now(), acc: 0, count: 0, fpsT: 0, frames: 0, lastUpAt: -1e9, blockUpUntil: 0 };
+let dirty = true;
+
+function applyAdaptive(dtMs, now) {
+  if (!canAdapt) return;
+  if (now - perf.start < 1500 || document.hidden) return;
+  perf.ema += (dtMs - perf.ema) * 0.06;
+  if (perf.ema > 20.8) perf.slow += dtMs; else perf.slow = Math.max(0, perf.slow - dtMs * 0.7);
+  if (perf.ema < 17.9 && now > perf.blockUpUntil) perf.fast += dtMs; else perf.fast = 0;
+  if (perf.slow > 900 && dynScale > MIN_SCALE + 1e-3) {
+    if (now - perf.lastUpAt < 5000) perf.blockUpUntil = now + 25000;
+    dynScale = Math.max(MIN_SCALE, dynScale * 0.86);
+    perf.slow = 0; perf.fast = 0; perf.ema = 17.0;
+    try { resize(false); dirty = true; } catch (err) { App.error = String(err && err.message || err); }
+  } else if (perf.fast > 7000 && dynScale < 0.999) {
+    dynScale = Math.min(1.0, dynScale * 1.09);
+    perf.lastUpAt = now; perf.fast = 0; perf.slow = 0;
+    try { resize(false); dirty = true; } catch (err) { App.error = String(err && err.message || err); }
+  }
+}
+
+function tick(now) {
+  if (App.error) return;
+  requestAnimationFrame(tick);
+  let dtMs = now - perf.last;
+  perf.last = now;
+  if (!(dtMs > 0)) dtMs = 16.7;
+  const dt = Math.min(0.05, dtMs / 1000);
+
+  if (!FROZEN) {
+    simTime += dt;
+    // smooth zoom
+    const kz = 1 - Math.exp(-dt * 9.0);
+    CAM.zoom += (CAM.zoomTarget - CAM.zoom) * kz;
+    // inertia
+    if (!CAM.dragging) {
+      if (CAM.resetting) {
+        const kr = 1 - Math.exp(-dt * 5.5);
+        CAM.userTheta += (0 - CAM.userTheta) * kr;
+        CAM.userPhi += (0 - CAM.userPhi) * kr;
+        if (Math.abs(CAM.userTheta) < 0.002 && Math.abs(CAM.userPhi) < 0.002) { CAM.userTheta = 0; CAM.userPhi = 0; CAM.resetting = false; }
+      } else {
+        CAM.userTheta += CAM.velTheta * dt * 60 * 0.85;
+        CAM.userPhi = clamp(CAM.userPhi + CAM.velPhi * dt * 60 * 0.85, -1.15, 1.15);
+        const decay = Math.exp(-dt * 3.6);
+        CAM.velTheta *= decay; CAM.velPhi *= decay;
+        if (Math.abs(CAM.velTheta) < 1e-4) CAM.velTheta = 0;
+        if (Math.abs(CAM.velPhi) < 1e-4) CAM.velPhi = 0;
+      }
+    }
+    dirty = true;
+  } else {
+    // still respond to zoom inputs while paused (debug determinism)
+    CAM.zoom += (CAM.zoomTarget - CAM.zoom) * (1 - Math.exp(-dt * 9.0));
+  }
+
+  if (dirty) {
+    const t0 = performance.now();
+    drawFrame(simTime);
+    dirty = false;
+    perf.frames++;
+    App.frames = perf.frames;
+    App.time = simTime;
+    App.simTime = simTime;
+    // fps estimate over 0.5 s windows
+    perf.acc += dtMs; perf.count++;
+    if (perf.acc > 500) {
+      App.fps = 1000 * perf.count / perf.acc;
+      perf.acc = 0; perf.count = 0;
+    }
+    if (!App.ready) { App.ready = true; }
+  }
+  applyAdaptive(dtMs, now);
+}
+
+window.addEventListener('resize', () => {
+  updateFraming();
+  try { resize(false); } catch (err) { App.error = String(err && err.message || err); }
+  dirty = true;
+});
+window.addEventListener('orientationchange', () => { setTimeout(() => { updateFraming(); try { resize(false); } catch (e) {} dirty = true; }, 60); });
+document.addEventListener('visibilitychange', () => { perf.last = performance.now(); dirty = true; });
+
+// hidden debugging API (not rendered)
+App.seek = (t) => { simTime = t; App.time = t; App.simTime = t; dirty = true; };
+App.setView = (v) => {
+  if (v && Number.isFinite(v.theta)) CAM.userTheta = v.theta;
+  if (v && Number.isFinite(v.phi)) CAM.userPhi = v.phi;
+  if (v && Number.isFinite(v.zoom)) { CAM.zoom = v.zoom; CAM.zoomTarget = v.zoom; }
+  dirty = true;
+};
+App.renderOnce = (t) => { if (Number.isFinite(t)) simTime = t; drawFrame(simTime); };
+App.state = () => ({
+  ready: App.ready, error: App.error, fps: +(+App.fps.toFixed(1)), time: +simTime.toFixed(2), frames: perf.frames,
+  gpu: rendererName, lowGPU: isLowGPU, budget: PIXEL_BUDGET,
+  w: RT.w, h: RT.h, dynScale: +dynScale.toFixed(3), fov: +(CAM.fov / DEG).toFixed(1), baseD: +CAM.baseD.toFixed(2),
+  shiftX: +CAM.shiftX.toFixed(3), aspect: +CAM.aspect.toFixed(3), floatOK, bloom: POST.bloom, exposure: POST.exposure,
+  zoom: +CAM.zoom.toFixed(3), zoomTarget: +CAM.zoomTarget.toFixed(3), theta: +CAM.userTheta.toFixed(3), phi: +CAM.userPhi.toFixed(3),
+  flare0: +AR_FLARE[0].toFixed(3), promPulse: +(App.lastPromPulse || 0).toFixed(3),
+});
+
+// first frame, then the loop
+try {
+  drawFrame(simTime);
+  App.ready = true; dirty = false; perf.last = performance.now();
+  if (FROZEN) canvas.classList.add('instant');
+  canvas.classList.add('on');
+} catch (err) { App.error = String(err && err.stack || err); console.error(App.error); }
+if (FROZEN) canvas.classList.add('instant');
+requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
